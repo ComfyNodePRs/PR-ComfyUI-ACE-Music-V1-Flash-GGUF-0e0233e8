@@ -62,12 +62,22 @@ Restart ComfyUI after installing the node and model. The node appears as **ACE M
 
 ## Use
 
+An example workflow is available at [ACE Music Flash F16 GGUF](example_workflows/ACE_Music_Flash_F16_GGUF.json) and in ComfyUI's custom-node workflow templates.
+
 1. Open a native ACE Music V1 Flash workflow, such as the [official text-to-music workflow](https://comfy.org/hub/workflows/ace-music-v1-flash-text-to-music/).
 2. Replace its checkpoint loader with **ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)**.
 3. Connect `MODEL`, `CLIP`, and `VAE` to the same inputs used by the original loader. Keep the native ACE Music nodes and sampler settings you prefer.
 4. Set the caption and optional lyrics, then queue the workflow. Save audio with a native audio save node.
 
 This generates new music; it does not enhance an existing audio file. The same seed does not guarantee the same song across different weights, runtimes, or sampling configurations.
+
+### Optional audio.cpp-style sampler
+
+Replace KSampler with **ACE Music Sampler (audio.cpp style)** and connect the MODEL, positive conditioning, empty ACE Music latent, and seed. Connect its LATENT output to the existing audio VAE decoder. The defaults are AB3, 15 steps and seed 42; guidance is fixed at 1. This sampler accepts one empty audio latent at a time, not an existing latent or a noise mask.
+
+It follows audio.cpp's Threefry noise layout, uniform flow schedule, and 768-frame windows with overlapping latent reference and blending. It still uses ComfyUI's model, conditioning, AB3/Euler implementation and VAE; the audio.cpp streaming decoder and its audio crossfades are not reproduced. Differences in numerical operations, token generation and decoding mean output is not bit-identical to audio.cpp. Only a short end-to-end generation and model-free window stitching have been checked; full-length audio quality remains unverified.
+
+For audio.cpp-style audio stitching, connect the sampler directly to **ACE Music VAE Decode (audio.cpp style)** and connect the ACE VAE from the loader. The sampler retains its overlapping latent windows; the decoder runs the native ComfyUI VAE on each window and crossfades the overlapping audio without the generic audio node's automatic loudness normalization. It requires the sampler's unmodified LATENT output and a single ACE Music VAE. It does not run audio.cpp's decoder or guarantee matching its numerical output, and it does not apply a fade-in.
 
 ## Implementation and precision
 

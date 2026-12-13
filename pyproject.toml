@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-ace-music-v1-flash-gguf"
 description = "Load the audio.cpp ACE Music V1 Flash F16 GGUF as native ComfyUI MODEL, CLIP, and VAE outputs."
-version = "1.0.0"
+version = "1.0.1"
 license = { file = "LICENSE" }
 dependencies = [
     "torch",

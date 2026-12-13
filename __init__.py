@@ -191,7 +191,7 @@ def decoder_state(reader):
     out['vae.output_conv.bias']=reader.tensor('decoder/output.bias')
     return out
 
-class GX10AceMusicNativeGGUF:
+class AceMusicNativeGGUF:
     @classmethod
     def INPUT_TYPES(cls):
         return {'required':{'gguf_name':([GGUF_NAME],)}}
@@ -229,5 +229,166 @@ class GX10AceMusicNativeGGUF:
         if not result or any(x is None for x in result[:3]):raise RuntimeError('Failed to create native ACE Music MODEL / CLIP / VAE')
         return tuple(result[:3])
 
-NODE_CLASS_MAPPINGS={'GX10AceMusicNativeGGUF':GX10AceMusicNativeGGUF}
-NODE_DISPLAY_NAME_MAPPINGS={'GX10AceMusicNativeGGUF':'ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)'}
+
+class GX10AceMusicNativeGGUF(AceMusicNativeGGUF):
+    """Compatibility alias for workflows created with the original node ID."""
+    DEPRECATED = True
+
+
+def audio_cpp_noise(seed, frames=768):
+    """Threefry2x32 noise, in audio.cpp's frame-major ordering."""
+    half = frames * 128 // 2
+    mask = 0xffffffff
+    high = (seed >> 32) & mask
+    low = seed & mask
+    keys = (high, low, high ^ low ^ 0x1bd11bda)
+    left = (torch.arange(half, dtype=torch.int64) + high) & mask
+    right = (torch.arange(half, dtype=torch.int64) + half + low) & mask
+    rotations = ((13, 15, 26, 6), (17, 29, 16, 24))
+    for block in range(5):
+        for shift in rotations[block % 2]:
+            left = (left + right) & mask
+            right = left ^ (((right << shift) | (right >> (32 - shift))) & mask)
+        left = (left + keys[(block + 1) % 3]) & mask
+        right = (right + keys[(block + 2) % 3] + block + 1) & mask
+    upper = torch.nextafter(torch.tensor(1.0), torch.tensor(0.0))
+    uniform = torch.cat((left, right)).to(torch.float32) * (2.0 ** -32)
+    uniform = torch.minimum(uniform, upper) * 2.0 - upper
+    return (torch.erfinv(uniform) * math.sqrt(2.0)).reshape(frames, 128).transpose(0, 1).unsqueeze(0).contiguous()
+
+
+class AceMusicAudioCppSampler:
+    """ACE Music windowed sampler using audio.cpp's noise and schedule."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required': {
+            'model': ('MODEL',), 'positive': ('CONDITIONING',),
+            'latent_image': ('LATENT',),
+            'seed': ('INT', {'default': 42, 'min': 0, 'max': 0xffffffff}),
+            'steps': ('INT', {'default': 15, 'min': 1, 'max': 1000}),
+            'sampler': (['ab3', 'euler'],),
+        }}
+
+    RETURN_TYPES = ('LATENT',)
+    FUNCTION = 'sample'
+    CATEGORY = 'audio/ACE Music audio.cpp'
+    DESCRIPTION = 'ACE Music audio.cpp-style Threefry noise, uniform flow schedule and overlapping windows. Native ComfyUI model and VAE still apply.'
+
+    def sample(self, model, positive, latent_image, seed, steps, sampler):
+        import comfy.sample
+        import comfy.samplers
+        import comfy.utils
+        latent = latent_image['samples']
+        if latent.ndim != 3 or latent.shape[0] != 1 or latent.shape[1] != 128:
+            raise ValueError('ACE Music audio.cpp sampler requires a single [1, 128, frames] latent')
+        if torch.count_nonzero(latent).item() or 'noise_mask' in latent_image:
+            raise ValueError('ACE Music audio.cpp sampler requires an empty latent without a noise mask')
+        frames = latent.shape[-1]
+        if any('audio_codes' not in c[1] or c[1]['audio_codes'].shape[-1] != frames for c in positive):
+            raise ValueError('ACE Music conditioning audio codes must match the latent length')
+        noise = audio_cpp_noise(seed)
+        sigmas = torch.tensor([1.0 - i / steps for i in range(steps + 1)], dtype=torch.float32)
+        retained = None
+        windows = []
+        progress = comfy.utils.ProgressBar(((max(0, frames - 768) + 511) // 512 + 1) * steps)
+        completed = 0
+        while retained is None or retained.shape[-1] < frames:
+            previous = 0 if retained is None else retained.shape[-1]
+            overlap = min(previous, 256)
+            start = previous - overlap
+            end = min(frames, start + 768)
+            length = end - start
+            redo = min(overlap, 16)
+            locked = overlap - redo
+            reference = torch.zeros((1, 128, length), dtype=torch.float32)
+            if overlap:
+                reference[:, :, :overlap] = retained[:, :, start:previous]
+            mask = None
+            if locked:
+                mask = torch.ones((1, 1, length), dtype=torch.float32)
+                mask[:, :, :locked] = 0
+            condition = []
+            for embedding, metadata in positive:
+                metadata = metadata.copy()
+                metadata['audio_codes'] = metadata['audio_codes'][..., start:end]
+                condition.append([embedding, metadata])
+            def callback(step, x0, x, total):
+                progress.update_absolute(completed + step + 1)
+            result = comfy.sample.sample_custom(model, noise[:, :, :length], 1.0,
+                comfy.samplers.sampler_object(sampler), sigmas, condition, [], reference,
+                noise_mask=mask, callback=callback, seed=seed)
+            result = result.cpu().float()
+            if locked:
+                result[:, :, :locked] = reference[:, :, :locked]
+            if redo:
+                blend = torch.linspace(0, 1, redo) if redo > 1 else torch.zeros(1)
+                result[:, :, locked:overlap] = torch.lerp(reference[:, :, locked:overlap], result[:, :, locked:overlap], blend)
+            windows.append((start, result))
+            retained = result if retained is None else torch.cat((retained[:, :, :start], result), dim=-1)
+            completed += steps
+        output = latent_image.copy()
+        output['samples'] = retained
+        output['ace_music_audio_cpp_windows'] = windows
+        output['ace_music_audio_cpp_source'] = retained
+        return (output,)
+
+
+class AceMusicVAEDecode:
+    """Decode native ACE VAE windows and crossfade like the audio.cpp session."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required': {'samples': ('LATENT',), 'vae': ('VAE',)}}
+
+    RETURN_TYPES = ('AUDIO',)
+    FUNCTION = 'decode'
+    CATEGORY = 'audio/ACE Music audio.cpp'
+    DESCRIPTION = 'Native ACE VAE with audio.cpp-style window crossfades and no automatic loudness normalization. Requires ACE Music Sampler windows.'
+
+    def decode(self, samples, vae):
+        latent = samples['samples']
+        if latent.ndim != 3 or latent.shape[0] != 1 or latent.shape[1] != 128:
+            raise ValueError('ACE Music VAE Decode requires a single [1, 128, frames] latent')
+        if getattr(vae, 'audio_sample_rate', None) != 48000 or getattr(vae, 'upscale_ratio', None) != 1920:
+            raise ValueError('ACE Music VAE Decode requires the ACE Music 48 kHz VAE')
+        windows = samples.get('ace_music_audio_cpp_windows')
+        if not windows or samples.get('ace_music_audio_cpp_source') is not latent:
+            raise ValueError('Connect an unmodified output from ACE Music Sampler (audio.cpp style)')
+        pieces = []
+        pending = None
+        committed = 0
+        total_frames = latent.shape[-1]
+        for index, (start, window) in enumerate(windows):
+            final = index == len(windows) - 1
+            end = start + window.shape[-1]
+            if window.ndim != 3 or window.shape[:2] != (1, 128) or start < 0 or end > total_frames:
+                raise ValueError('Invalid ACE Music sampler window')
+            if start * 1920 != committed or (not final and end - start != 768) or (final and end != total_frames):
+                raise ValueError('Inconsistent ACE Music sampler window positions')
+            audio = vae.decode(window).movedim(-1, 1).float()
+            if audio.shape != (1, 2, window.shape[-1] * 1920):
+                raise ValueError('Unexpected ACE Music VAE decoded audio shape')
+            if pending is not None:
+                fade = pending.shape[-1]
+                if fade > audio.shape[-1]:
+                    raise ValueError('ACE Music crossfade exceeds decoded window')
+                weights = torch.linspace(0, 1, fade, device=audio.device, dtype=audio.dtype) if fade > 1 else audio.new_zeros(1)
+                audio[:, :, :fade] = torch.lerp(pending.to(audio.device), audio[:, :, :fade], weights)
+            stable_frames = end if final else end - 256
+            count = (stable_frames - start) * 1920
+            pieces.append(audio[:, :, :count])
+            pending = audio[:, :, count:]
+            committed = stable_frames * 1920
+        waveform = torch.cat(pieces, dim=-1)
+        if waveform.shape[-1] != total_frames * 1920:
+            raise ValueError('ACE Music decoded audio length mismatch')
+        return ({'waveform': waveform, 'sample_rate': 48000},)
+
+
+NODE_CLASS_MAPPINGS={'AceMusicNativeGGUF':AceMusicNativeGGUF,
+                     'GX10AceMusicNativeGGUF':GX10AceMusicNativeGGUF,
+                     'AceMusicAudioCppSampler':AceMusicAudioCppSampler,
+                     'AceMusicVAEDecode':AceMusicVAEDecode}
+NODE_DISPLAY_NAME_MAPPINGS={'AceMusicNativeGGUF':'ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)',
+                            'GX10AceMusicNativeGGUF':'ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Legacy)',
+                            'AceMusicAudioCppSampler':'ACE Music Sampler (audio.cpp style)',
+                            'AceMusicVAEDecode':'ACE Music VAE Decode (audio.cpp style)'}
