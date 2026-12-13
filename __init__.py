@@ -2,8 +2,8 @@
 
 The bundle is specific to audio.cpp's F16 pack, not a generic GGUF loader.
 Decoder transposed-convolution kernels are unpacked from its phase-packed form.
-Tokenizer assets and expected architecture shapes come from the local native
-checkpoint; all model and decoder weights come from the selected GGUF.
+Tokenizer assets, logical shapes, and model weights come from the GGUF.
+An included shape manifest validates compatibility with the native nodes.
 """
 import json
 import logging
@@ -13,24 +13,24 @@ import os
 import struct
 
 import torch
-from safetensors import safe_open
 import comfy.sd
 import folder_paths
 
 GGUF_NAME = 'ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf'
-REFERENCE = 'ACE-Music/ace_music_v1_flash_bf16.safetensors'
+SCHEMA_PATH = os.path.join(os.path.dirname(__file__), 'ace_music_flash_schema.json')
 
 class AudioCppReader:
     def __init__(self, path):
-        self.file = open(path, 'rb')
-        self.buf = mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_COPY)
+        with open(path, 'rb') as source:
+            self.buf = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_COPY)
         self.pos = 0
         if self.take(4) != b'GGUF' or self.u32() != 3:
             raise ValueError('Expected a GGUF v3 file')
         count, field_count = self.u64(), self.u64()
         if count > 10000 or field_count > 10000:
             raise ValueError('Unexpected GGUF header size')
-        names = None
+        names = ranks = shapes = asset_names = asset_offsets = asset_data = None
+        architecture = family = None
         alignment = 32
         for _ in range(field_count):
             key = self.string(); t = self.u32()
@@ -39,11 +39,46 @@ class AudioCppReader:
                 if item_type != 8 or n != count:
                     raise ValueError('Invalid audio.cpp logical names')
                 names = [self.string() for _ in range(n)]
+            elif key in ('general.architecture', 'audiocpp.model_spec.family') and t == 8:
+                value = self.string()
+                if key == 'general.architecture': architecture = value
+                else: family = value
+            elif key in ('audiocpp.tensor_ranks', 'audiocpp.tensor_shapes',
+                         'audiocpp.embedded_files.offsets') and t == 9:
+                item_type, n = self.u32(), self.u64()
+                formats = {'audiocpp.tensor_ranks': (5, '<i', 8 * count),
+                           'audiocpp.tensor_shapes': (11, '<q', 8 * count),
+                           'audiocpp.embedded_files.offsets': (10, '<Q', 10001)}
+                expected_type, fmt, limit = formats[key]
+                if item_type != expected_type or n > limit:
+                    raise ValueError(f'Invalid GGUF metadata array: {key}')
+                values = [struct.unpack(fmt, self.take(struct.calcsize(fmt)))[0] for _ in range(n)]
+                if key == 'audiocpp.tensor_ranks': ranks = values
+                elif key == 'audiocpp.tensor_shapes': shapes = values
+                else: asset_offsets = values
+            elif key == 'audiocpp.embedded_files.names' and t == 9:
+                item_type, n = self.u32(), self.u64()
+                if item_type != 8 or n > 10000: raise ValueError('Invalid embedded file names')
+                asset_names = [self.string() for _ in range(n)]
+            elif key == 'audiocpp.embedded_files.data' and t == 9:
+                item_type, n = self.u32(), self.u64()
+                if item_type != 0 or self.pos + n > len(self.buf):
+                    raise ValueError('Invalid embedded file data')
+                asset_data = (self.pos, n)
+                self.pos += n
             elif key == 'general.alignment' and t == 4:
                 alignment = self.u32()
             else:
                 self.skip(t)
-        if names is None or not (1 <= alignment <= 4096 and alignment & (alignment-1) == 0):
+        if (architecture != 'audiocpp' or family != 'ace_music' or names is None
+                or ranks is None or shapes is None or len(ranks) != count
+                or any(rank < 0 or rank > 8 for rank in ranks) or sum(ranks) != len(shapes)
+                or asset_names is None or asset_offsets is None or asset_data is None
+                or len(asset_offsets) != len(asset_names) + 1
+                or len(set(asset_names)) != len(asset_names)
+                or asset_offsets[0] != 0 or asset_offsets[-1] > asset_data[1]
+                or any(a > b for a, b in zip(asset_offsets, asset_offsets[1:]))
+                or not (1 <= alignment <= 4096 and alignment & (alignment-1) == 0)):
             raise ValueError('Unsupported audio.cpp GGUF metadata')
         infos = []
         for _ in range(count):
@@ -55,6 +90,18 @@ class AudioCppReader:
         self.data_start = (self.pos + alignment - 1) // alignment * alignment
         self.infos = dict(zip(names, infos))
         if len(self.infos) != count: raise ValueError('Duplicate logical tensor names')
+        self.logical_shapes = {}
+        cursor = 0
+        for name, rank in zip(names, ranks):
+            shape = shapes[cursor:cursor+rank]
+            cursor += rank
+            if any(dim <= 0 for dim in shape): raise ValueError(f'Invalid logical shape: {name}')
+            physical_shape = self.infos[name][1]
+            if math.prod(shape) != math.prod(physical_shape):
+                raise ValueError(f'Logical/physical tensor size mismatch: {name}')
+            self.logical_shapes[name] = shape
+        self.assets = {name: (asset_data[0] + asset_offsets[i], asset_offsets[i+1] - asset_offsets[i])
+                       for i, name in enumerate(asset_names)}
 
     def take(self,n):
         if n < 0 or self.pos+n > len(self.buf): raise ValueError('Truncated GGUF')
@@ -82,7 +129,12 @@ class AudioCppReader:
         dtypes={0:torch.float32,1:torch.float16,30:torch.bfloat16}
         if typ not in dtypes:raise ValueError(f'Unsupported tensor type {typ}: {name}; F16 package required')
         n=math.prod(shape) if shape else 1
-        return torch.frombuffer(self.buf,dtype=dtypes[typ],count=n,offset=self.data_start+offset).reshape(shape)
+        return torch.frombuffer(self.buf,dtype=dtypes[typ],count=n,offset=self.data_start+offset).reshape(self.logical_shapes[name])
+    def asset(self, name):
+        if name not in self.assets: raise ValueError(f'Missing embedded GGUF asset: {name}')
+        offset, length = self.assets[name]
+        if not 0 < length <= 64 * 1024 * 1024: raise ValueError(f'Invalid embedded GGUF asset size: {name}')
+        return torch.frombuffer(self.buf, dtype=torch.uint8, count=length, offset=offset).clone()
 
 def target(name):
     if name.startswith('lm/model.language_model.'):
@@ -146,15 +198,12 @@ class GX10AceMusicNativeGGUF:
     RETURN_TYPES=('MODEL','CLIP','VAE')
     FUNCTION='load'
     CATEGORY='audio/ACE Music audio.cpp'
-    DESCRIPTION='Experimental: audio.cpp F16 GGUF weights exposed to the existing native ACE Music MODEL / CLIP / VAE nodes. Uses BF16 checkpoint tokenizer assets.'
+    DESCRIPTION='Experimental: audio.cpp F16 GGUF weights and embedded tokenizer assets exposed to native ACE Music MODEL / CLIP / VAE nodes.'
     def load(self,gguf_name):
         gguf_path=folder_paths.get_full_path('audio_encoders',gguf_name)
-        ref=folder_paths.get_full_path('checkpoints',REFERENCE)
-        if not gguf_path or not ref:raise FileNotFoundError('F16 GGUF and native BF16 checkpoint are both required')
-        with open(ref,'rb') as f:
-            length=struct.unpack('<Q',f.read(8))[0]
-            if length>32*1024*1024:raise ValueError('Unexpected native checkpoint header')
-            expected=json.loads(f.read(length));expected.pop('__metadata__',None)
+        if not gguf_path:raise FileNotFoundError('ACE Music F16 GGUF is required')
+        with open(SCHEMA_PATH, encoding='utf-8') as f:
+            expected=json.load(f)
         reader=AudioCppReader(gguf_path)
         state={}
         for name in reader.infos:
@@ -162,19 +211,20 @@ class GX10AceMusicNativeGGUF:
             if key:
                 if key not in expected:raise ValueError(f'Unexpected mapped tensor {key}')
                 v=reader.tensor(name)
-                shape=expected[key]['shape']
+                shape=expected[key]
                 if list(v.shape)!=shape:
-                    if v.numel()!=math.prod(shape):raise ValueError(f'Shape mismatch {key}: {tuple(v.shape)} vs {shape}')
+                    if not (key.endswith('.refiner_scale') and list(v.shape)==[1] and shape==[]):
+                        raise ValueError(f'Shape mismatch {key}: {tuple(v.shape)} vs {shape}')
                     v=v.reshape(shape)
                 state[key]=v
         state.update(decoder_state(reader))
-        with safe_open(ref,framework='pt',device='cpu') as sf:
-            for k in ('text_encoders.ace_lm_tokenizer_json','text_encoders.ace_dit_tokenizer_json'):
-                state[k]=sf.get_tensor(k)
+        for key, name in (('text_encoders.ace_lm_tokenizer_json', 'lm/tokenizer.json'),
+                          ('text_encoders.ace_dit_tokenizer_json', 'dit/tokenizer/tokenizer.json')):
+            state[key]=reader.asset(name)
         missing=set(expected)-set(state);extra=set(state)-set(expected)
-        wrong=[(k,list(state[k].shape),v['shape']) for k,v in expected.items() if k in state and list(state[k].shape)!=v['shape']]
+        wrong=[(k,list(state[k].shape),shape) for k,shape in expected.items() if k in state and list(state[k].shape)!=shape]
         if missing or extra or wrong:raise ValueError(f'GGUF architecture mismatch: missing={sorted(missing)}, extra={sorted(extra)}, shapes={wrong[:10]}')
-        logging.info('[ACE Music native GGUF] loading %d F16 package tensors and native tokenizer assets',len(reader.infos))
+        logging.info('[ACE Music native GGUF] loading %d package tensors and embedded tokenizer assets',len(reader.infos))
         result=comfy.sd.load_state_dict_guess_config(state,output_vae=True,output_clip=True,output_clipvision=False,embedding_directory=folder_paths.get_folder_paths('embeddings'))
         if not result or any(x is None for x in result[:3]):raise RuntimeError('Failed to create native ACE Music MODEL / CLIP / VAE')
         return tuple(result[:3])

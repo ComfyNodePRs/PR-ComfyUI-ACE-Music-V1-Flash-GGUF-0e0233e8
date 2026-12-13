@@ -8,7 +8,6 @@ This is a compatibility loader for one specific all-in-one GGUF layout. It does 
 
 - A ComfyUI build with native ACE Music V1 Flash nodes. The smoke test used development commit [`35415aed11de69d5aee991790e29648e3dabfacd`](https://github.com/Comfy-Org/ComfyUI/commit/35415aed11de69d5aee991790e29648e3dabfacd) (runtime reported 0.48.0).
 - [audio-cpp/ACE-Music-V1-Flash-GGUF](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF), **`ace-music-v1-flash-f16.gguf`**. The tested file is 10,301,629,120 bytes; SHA-256 `cc6ab39500275742269dd358fd52e9b02daf8dd08facd5465b8a8ee8ff0efb86`.
-- [Hippotes/ACE-Music-V1-Flash-ComfyUI](https://huggingface.co/Hippotes/ACE-Music-V1-Flash-ComfyUI), **`ace_music_v1_flash_bf16.safetensors`**. The current loader reads tokenizer data and expected tensor shapes from this checkpoint; it does not use its model weights. This dependency is required even though the GGUF contains tokenizer assets.
 - The Python packages already required by ComfyUI, including PyTorch and safetensors. No audio.cpp installation is needed.
 
 ## Install
@@ -24,13 +23,11 @@ Place the models in ComfyUI's normal model folders, using these **exact names an
 
 ```text
 ComfyUI/models/
-├── audio_encoders/
-│   └── ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf
-└── checkpoints/
-    └── ACE-Music/ace_music_v1_flash_bf16.safetensors
+└── audio_encoders/
+    └── ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf
 ```
 
-An equivalent `extra_model_paths.yaml` configuration works if it registers `audio_encoders` and `checkpoints`. Restart ComfyUI after installation. The node appears as **ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)**.
+An equivalent `extra_model_paths.yaml` configuration works if it registers `audio_encoders`. Restart ComfyUI after installation. The node appears as **ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)**. A separate BF16 checkpoint is not required.
 
 ## Use
 
@@ -43,7 +40,7 @@ This generates new music; it does not enhance an existing audio file. The same s
 
 ## Implementation and precision
 
-The node reads the self-contained F16 GGUF and maps its language model, loop state, text encoders, diffusion model, and waveform decoder to native ComfyUI layouts. Audio.cpp's phase-packed decoder kernels are unpacked into transposed convolutions. Its fused decoder bias is represented as one bias plus a zero bias, so arithmetic order can differ from audio.cpp.
+The node reads the self-contained F16 GGUF and maps its language model, loop state, text encoders, diffusion model, and waveform decoder to native ComfyUI layouts. Tokenizer files and logical tensor shapes are read from the GGUF. The included `ace_music_flash_schema.json` records expected native tensor shapes for compatibility validation and contains no weights. Audio.cpp's phase-packed decoder kernels are unpacked into transposed convolutions. Its fused decoder bias is represented as one bias plus a zero bias, so arithmetic order can differ from audio.cpp.
 
 **F16 refers to the source package's weight storage**, not a guarantee that every operation runs in FP16. On the tested ComfyUI build, the diffusion model selected BF16, the CLIP wrapper and VAE selected FP16, and parts of text generation used BF16. This node does not change global precision settings. Output is not guaranteed to match audio.cpp bit for bit.
 
