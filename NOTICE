@@ -1,0 +1,9 @@
+ComfyUI ACE Music V1 Flash GGUF
+
+The phase-packed decoder mapping was developed with reference to the ACE Music
+converter in audio.cpp, copyright 2026 ShugoAI LLC, licensed under Apache-2.0:
+https://github.com/0xShug0/audio.cpp/blob/main/tools/gguf/ace_music_convert.py
+
+ACE Music model weights and conversions are separately licensed. They are not
+included in this repository. See their model card for licensing and attribution:
+https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF
