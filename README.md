@@ -10,16 +10,21 @@ This is a compatibility loader for one specific all-in-one GGUF layout. It does 
 - [audio-cpp/ACE-Music-V1-Flash-GGUF](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF), **`ace-music-v1-flash-f16.gguf`**. The tested file is 10,301,629,120 bytes; SHA-256 `cc6ab39500275742269dd358fd52e9b02daf8dd08facd5465b8a8ee8ff0efb86`.
 - The Python packages already required by ComfyUI, including PyTorch and safetensors. No audio.cpp installation is needed.
 
-## Install
+## Installation
 
-Clone this repository into `ComfyUI/custom_nodes`:
+### 1. Install the custom node
+
+From the ComfyUI root directory, clone this repository into `custom_nodes`:
 
 ```bash
-cd ComfyUI/custom_nodes
-git clone https://github.com/joonsoome/ComfyUI-ACE-Music-V1-Flash-GGUF.git
+git clone https://github.com/joonsoome/ComfyUI-ACE-Music-V1-Flash-GGUF.git custom_nodes/ComfyUI-ACE-Music-V1-Flash-GGUF
 ```
 
-Place the models in ComfyUI's normal model folders, using these **exact names and subdirectories**:
+Use an existing ComfyUI Python environment; this node has no separate installation command for audio.cpp or a BF16 checkpoint.
+
+### 2. Download the F16 GGUF
+
+Download [`ace-music-v1-flash-f16.gguf`](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/64e7b49ec800af688b0c7d7670d9274eb51fd8ec/ace-music-v1-flash-f16.gguf) and place it under an `audio_encoders` model directory using this **exact relative path**:
 
 ```text
 ComfyUI/models/
@@ -27,7 +32,33 @@ ComfyUI/models/
     └── ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf
 ```
 
-An equivalent `extra_model_paths.yaml` configuration works if it registers `audio_encoders`. Restart ComfyUI after installation. The node appears as **ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)**. A separate BF16 checkpoint is not required.
+For example, on Linux, from the ComfyUI root directory:
+
+```bash
+mkdir -p models/audio_encoders/ACE-Music/audio-cpp
+curl --fail --location --output models/audio_encoders/ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf.part \
+  https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/64e7b49ec800af688b0c7d7670d9274eb51fd8ec/ace-music-v1-flash-f16.gguf && \
+  mv models/audio_encoders/ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf.part models/audio_encoders/ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf
+sha256sum models/audio_encoders/ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf
+```
+
+The SHA-256 for this tested revision is `cc6ab39500275742269dd358fd52e9b02daf8dd08facd5465b8a8ee8ff0efb86`. On other systems, download the linked file in a browser and place it at the same relative path.
+
+### 3. Optional: use an external model directory
+
+The loader resolves the file through ComfyUI's `audio_encoders` search paths. If your model store is outside the ComfyUI installation, register it in `extra_model_paths.yaml`. For example, an external store rooted at `/mnt/data/ComfyUI` can use:
+
+```yaml
+external_ssd:
+  base_path: /mnt/data/ComfyUI
+  audio_encoders: models/audio_encoders
+```
+
+With that example, the complete model path is `/mnt/data/ComfyUI/models/audio_encoders/ACE-Music/audio-cpp/ace-music-v1-flash-f16.gguf`. Add `audio_encoders` to an existing entry if one already points to your model store; do not duplicate its key. Change `base_path` to match your own system.
+
+### 4. Restart ComfyUI
+
+Restart ComfyUI after installing the node and model. The node appears as **ACE Music Flash F16 GGUF → MODEL / CLIP / VAE (Experimental)**. A separate BF16 checkpoint is not required.
 
 ## Use
 
